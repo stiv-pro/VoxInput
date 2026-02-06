@@ -22,7 +22,7 @@ else
 fi
 
 $SUDO apt update
-$SUDO apt install -y python3-pip python3-venv python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-appindicator3-0.1 libportaudio2 portaudio19-dev xdotool ffmpeg unzip wget
+$SUDO apt install -y python3-pip python3-venv python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-appindicator3-0.1 libportaudio2 portaudio19-dev xdotool wl-clipboard ffmpeg unzip wget
 
 # 2. Setup Python Environment
 echo "Setting up Python environment..."
