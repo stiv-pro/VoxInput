@@ -1,5 +1,6 @@
 import audioop
 import logging
+import os
 import signal
 import sys
 import threading
@@ -9,7 +10,7 @@ from gi.repository import GLib
 from pynput import keyboard
 
 from .audio import AudioCapture
-from .config import HOTKEY, LOG_FILE
+from .config import HOTKEY, LOG_FILE, PID_FILE
 from .injection import TextInjector
 from .recognizer import SpeechRecognizer
 from .settings import SettingsManager
@@ -30,17 +31,56 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+def check_single_instance():
+    """
+    Ensure only one instance of VoxInput is running.
+    Uses a PID file to track the running instance.
+    """
+    if os.path.exists(PID_FILE):
+        try:
+            with open(PID_FILE, 'r') as f:
+                old_pid = int(f.read().strip())
+
+            # Check if the process is still running
+            try:
+                os.kill(old_pid, 0)  # Signal 0 just checks if process exists
+                logger.error(f"VoxInput is already running (PID: {old_pid})")
+                sys.exit(1)
+            except OSError:
+                # Process doesn't exist, remove stale PID file
+                logger.warning(f"Removing stale PID file (PID {old_pid} not running)")
+                os.remove(PID_FILE)
+        except (ValueError, IOError) as e:
+            logger.warning(f"Invalid PID file, removing: {e}")
+            os.remove(PID_FILE)
+
+    # Write current PID
+    with open(PID_FILE, 'w') as f:
+        f.write(str(os.getpid()))
+    logger.info(f"Instance started with PID: {os.getpid()}")
+
+
+def cleanup_pid_file():
+    """Remove PID file on exit."""
+    if os.path.exists(PID_FILE):
+        try:
+            os.remove(PID_FILE)
+            logger.info("PID file removed")
+        except Exception as e:
+            logger.warning(f"Failed to remove PID file: {e}")
+
+
 class VoxInputApp:
     def __init__(self):
         self.audio = AudioCapture()
         self.recognizer = SpeechRecognizer()
         self.injector = TextInjector()
         self.settings = SettingsManager()
-        
+
         self.is_listening = False
         self.should_quit = False
         self.processing_thread = None
-        
+
         # Initialize UI
         self.ui = SystemTrayApp(
             toggle_callback=self.toggle_listening,
@@ -53,7 +93,7 @@ class VoxInputApp:
         was_listening = self.is_listening
         if was_listening:
             self.stop_listening()
-            
+
         try:
             # Re-initialize recognizer (reads new settings)
             self.recognizer = SpeechRecognizer()
@@ -75,33 +115,33 @@ class VoxInputApp:
         if self.is_listening:
             logger.warning("Already listening.")
             return
-            
+
         logger.info("Starting listening...")
         self.is_listening = True
         self.ui.set_listening_state(True)
         self.recognizer.reset_state() # Reset streaming buffers
         self.audio.start()
-        
+
         self.processing_thread = threading.Thread(target=self._process_loop)
         self.processing_thread.start()
 
     def stop_listening(self):
         if not self.is_listening:
             return
-            
+
         logger.info("Stopping listening...")
         self.is_listening = False
         self.ui.set_listening_state(False)
         self.audio.stop()
-        
+
         if self.processing_thread:
             self.processing_thread.join(timeout=1.0)
             self.processing_thread = None
 
     def _process_loop(self):
-        
+
         silence_start_time = None
-        
+
         while self.is_listening and not self.should_quit:
             data = self.audio.get_data()
             if data:
@@ -110,7 +150,7 @@ class VoxInputApp:
                     rms = audioop.rms(data, 2) # 2 bytes per sample (16-bit)
                 except Exception:
                     rms = 0
-                
+
                 if rms < self.settings.get("silence_threshold", 500):
                     if silence_start_time is None:
                         silence_start_time = time.time()
@@ -124,7 +164,7 @@ class VoxInputApp:
                                 self.injector.type_text(final_text)
                         except Exception as e:
                             logger.error(f"Error finalizing: {e}")
-                        
+
                         silence_start_time = None # Reset so we don't spam finalize
                 else:
                     # Voice detected
@@ -145,6 +185,7 @@ class VoxInputApp:
         self.should_quit = True
         self.stop_listening()
         self.audio.terminate()
+        cleanup_pid_file()
         Gtk.main_quit()
         sys.exit(0)
 
@@ -152,7 +193,7 @@ class VoxInputApp:
         # Setup signal handlers
         signal.signal(signal.SIGINT, lambda s, f: self.quit_app())
         signal.signal(signal.SIGUSR1, lambda s, f: self.toggle_listening())
-        
+
         # Start global hotkey listener
         # Note: Global hotkeys with pynput on Linux can be tricky and might block.
         # We are now using system-level shortcuts via SIGUSR1, so we disable this internal listener
@@ -160,12 +201,12 @@ class VoxInputApp:
         # self.hotkey_thread = threading.Thread(target=self._listen_hotkeys)
         # self.hotkey_thread.daemon = True
         # self.hotkey_thread.start()
-        
+
         # Run UI loop
         Gtk.main()
 
     def _listen_hotkeys(self):
-        
+
         def on_activate():
             # Run in main thread context if possible, or careful with Gtk
             # Gtk is not thread safe. Use GLib.idle_add
@@ -180,9 +221,13 @@ class VoxInputApp:
 
 if __name__ == "__main__":
     try:
+        # Ensure only one instance is running
+        check_single_instance()
+
         app = VoxInputApp()
         logger.info("VoxInput Application Started")
         app.run()
     except Exception as e:
         logger.critical(f"Unhandled exception in main: {e}", exc_info=True)
+        cleanup_pid_file()
         sys.exit(1)
